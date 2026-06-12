@@ -18,6 +18,8 @@
  *   --source           session source tag for filtering
  */
 
+import { promises as fs } from "node:fs";
+
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -355,7 +357,26 @@ export async function execute(
   });
 
   // ── Build prompt ───────────────────────────────────────────────────────
-  const prompt = buildPrompt(ctx, config);
+  let prompt = buildPrompt(ctx, config);
+
+  // Prepend the Paperclip-managed instructions bundle (AGENTS.md) so the
+  // agent receives its role instructions. Builtin adapters consume
+  // config.instructionsFilePath the same way.
+  const instructionsFilePath = cfgString(config.instructionsFilePath);
+  let injectedInstructionsChars = 0;
+  if (instructionsFilePath) {
+    try {
+      const instructions = (
+        await fs.readFile(instructionsFilePath, "utf8")
+      ).trim();
+      if (instructions) {
+        prompt = `## Role instructions (AGENTS.md)\n\n${instructions}\n\n---\n\n${prompt}`;
+        injectedInstructionsChars = instructions.length;
+      }
+    } catch {
+      // Non-fatal — the run proceeds with the base prompt
+    }
+  }
 
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
@@ -426,10 +447,26 @@ export async function execute(
   }
 
   // ── Resolve working directory ──────────────────────────────────────────
+  // The server passes the resolved run workspace as ctx.context.paperclipWorkspace
+  // (same contract the builtin adapters consume). An explicit config.cwd wins
+  // over the per-agent "agent_home" fallback, but not over a real project
+  // workspace. ctx.config.workspaceDir is kept as a legacy fallback.
+  const workspaceContext = (ctx.context?.paperclipWorkspace ?? {}) as Record<
+    string,
+    unknown
+  >;
+  const workspaceCwd = cfgString(workspaceContext.cwd);
+  const workspaceSource = cfgString(workspaceContext.source);
+  const configuredCwd = cfgString(config.cwd);
+  const effectiveWorkspaceCwd =
+    workspaceSource === "agent_home" && configuredCwd ? undefined : workspaceCwd;
   const cwd =
-    cfgString(config.cwd) || cfgString(ctx.config?.workspaceDir) || ".";
+    effectiveWorkspaceCwd ||
+    configuredCwd ||
+    cfgString(ctx.config?.workspaceDir) ||
+    ".";
   try {
-    await ensureAbsoluteDirectory(cwd);
+    await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
   } catch {
     // Non-fatal
   }
@@ -439,6 +476,12 @@ export async function execute(
     "stdout",
     `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
   );
+  if (injectedInstructionsChars > 0) {
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Injected role instructions (${injectedInstructionsChars} chars from ${instructionsFilePath})\n`,
+    );
+  }
   if (prevSessionId) {
     await ctx.onLog(
       "stdout",
